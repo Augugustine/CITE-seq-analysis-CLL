@@ -1,0 +1,413 @@
+---
+title: "Enrichment"
+format: html
+editor: visual
+---
+
+Goal: To investigate the transdifferentiation population in various bulk datasets from CLL, Richter’s transformation (RT) and other conditions, with a view to linking this population to clinical data. To investigate using bulk data from PBMCs as well as lymph nodes.
+
+```{r}
+#| message: false
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(survival)
+library(survminer)
+library(ggpubr)
+library(splines)
+library(starTracer)
+devtools::load_all("/home/a.blanc-boekholt/Documents/Singlecell-R/multideconv")
+source("functions.R")
+
+# CITE seq data patients 2 and 3 merged --> for the Intermediate population signatures 
+data<-readRDS(params$dataseq)
+#data<-subset(data, subset = Annotation != "Erythroblast")
+data$Annotation<-ifelse(data$Annotation %in% c("B intermediate", "B naive", "B memory", "B"), "B cells", data$Annotation)
+data$Annotation<-ifelse(data$Annotation %in% c("CD4 T", "CD8 T", "T"), "T cells", data$Annotation)
+data$sample_time <- paste(data$patient, data$timepoint, sep = "_")
+DefaultAssay(data) <- "RNA"
+data <- subset(data, subset = Annotation %in% c("B cells","Macrophage","Bridge"))
+Idents(data) <- data$Annotation
+```
+
+## Genes signature
+
+```{r}
+# New definition of bridge: Bridge based on UMAp and CD19>=1.4
+cd19_val <- as.numeric(LayerData(data, assay = "ADT", layer = "data")["CD19.1", ])
+meta <- data@meta.data
+
+data$Celltype <- case_when(
+  meta$Annotation == "Bridge" & !is.na(cd19_val) & cd19_val >= 0.75 ~ "Bridge",
+  meta$Annotation == "Bridge" ~ as.character(meta$final_annot),
+  TRUE ~ as.character(meta$Annotation))
+data$Celltype<-ifelse(data$Celltype %in% c("B intermediate", "B naive", "B memory", "B"), "B cells", data$Celltype)
+data$Celltype<-ifelse(data$Celltype =="Bridge", "Intermediate population", data$Celltype)
+table(Annotation = data$Annotation, Celltype = data$Celltype, useNA = "ifany")
+Idents(data) <- data$Celltype
+```
+
+Seurat
+
+```{r}
+# Calculate the top markers
+Idents(data) <- "Celltype"
+markers <- FindAllMarkers(data, assay = "RNA", slot = "data", only.pos = TRUE, min.pct = 0.25, logfc.threshold = 0.8, max.cells.per.ident = 1000)
+# Filter significant markers
+top_markers <- markers[markers$p_val_adj < 0.05, ]
+# Split marker genes by cluster
+top_markers_list <- split(top_markers$gene, top_markers$cluster)
+
+# Evaluate/Checking specificity of the signatures 
+fc_col <- intersect(c("avg_log2FC", "logFC", "avg_logFC"), names(top_markers))[1]
+
+markers_scored <- top_markers %>%
+  mutate(
+    fc = .data[[fc_col]],
+    specificity = (pct.1 - pct.2) * pmax(fc, 0),
+    expr_diff = pct.1 - pct.2,
+    support = pct.1 * fc,
+    robust = ifelse(p_val_adj < 0.05 & pct.1 > 0.25, TRUE, FALSE)) %>%
+  arrange(cluster, desc(specificity), desc(fc), desc(expr_diff))
+
+best_markers <- markers_scored %>%
+  group_by(cluster) %>%
+  slice_head(n = 60) %>%
+  ungroup()
+top_markers_list <- split(best_markers$gene, best_markers$cluster)
+
+# signature into gmt file
+signature <- top_markers_list$Bridge
+gmt <- data.frame(signature_name = "Intermediate population", description = "NA", genes = I(list(signature)))
+
+write.table(data.frame("Intermediate population","NA", t(signature)),
+  file = "/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/Signature_intermediate_pop.gmt",sep = "\t",quote = FALSE,row.names = FALSE,col.names = FALSE)
+```
+
+StarTracer
+
+```{r}
+library(starTracer) 
+Idents(data) <- data$Annotation
+data <- FindVariableFeatures(data, selection.method = "vst", nfeatures = 2000)
+
+res <- searchMarker(
+  x = data, #the input seurat object
+  thresh.1 = 0.5,
+  thresh.2 = NULL,
+  method = "pos", 
+  num = 150,
+  gene.use = NULL,
+  meta.data = NULL,
+  ident.use = Annotation)
+
+markers<-res[["exprs.markers"]]
+markers<-as.data.frame(markers)
+markers_genes<-rownames(markers)
+
+# Split marker genes by cluster
+top_markers_df <- res$para_frame[res$para_frame$gene %in% res$genes.markers, ]
+nrow(top_markers_df)
+length(res$genes.markers)
+# List by cluster
+markers_gene <- split(as.character(top_markers_df$gene), top_markers_df$max.X)
+str(markers_gene)
+sapply(markers_gene, length)
+
+# Plots
+DotPlot(object = data,
+    features = markers_genes,
+    group.by = "Annotation") +
+  RotatedAxis()+labs(y = NULL, x = "Genes") +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+
+# signature into gmt file
+signature <- markers_gene$Bridge
+gmt <- data.frame(signature_name = "Intermediate population", description = "NA", genes = I(list(signature)))
+
+write.table(data.frame("Intermediate population","NA", t(signature)),
+  file = "/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/Signature_intermediate_pop.gmt",sep = "\t",quote = FALSE,row.names = FALSE,col.names = FALSE)
+```
+
+#### Signature validation
+
+AUCell
+
+```{r}
+geneSets<-signature
+counts <- GetAssayData(data, slot = "counts")
+cells_rankings <- AUCell_buildRankings(
+  counts, plotStats = FALSE)
+cells_AUC <- AUCell_calcAUC(geneSets, cells_rankings)
+
+png("~/Documents/Singlecell-R/Scripts/Plots/thresholds_cite.png", width = 1200, height = 1000)
+par(cex = 3, cex.axis = 1.6, cex.lab = 1.4,cex.main = 1.8)
+cells_assignment <- AUCell_exploreThresholds(cells_AUC, plotHist=TRUE, assign=TRUE)
+dev.off()
+
+# AUCell score = signature activity per cell
+AUC<-getAUC(cells_AUC)
+AUC<-t(AUC)
+#Color the cell with higher AUC score than the thresholds
+thre<-cells_assignment[["geneSet"]][["aucThr"]][["selected"]] 
+# Add the signature activity in teh seurat object
+data <- AddMetaData(data, metadata = AUC)
+
+#Violin plot
+comparisons <- list(
+  c("B cells", "Bridge"),
+  c("Bridge", "Macrophage"),
+  c("B cells", "Macrophage"))
+plot<-ggplot(data@meta.data, aes(x = Annotation, y = geneSet, fill = Annotation))  + geom_boxplot(width = 0.1, outlier.shape = NA) + stat_compare_means(comparisons = comparisons, method = "wilcox.test", label.y = c(0.055, 0.060, 0.065), tip.length = 0.01) + theme_classic() + theme(axis.text.x = element_text(angle = 45, hjust = 1, size=14), axis.text.y=element_text(size = 14), axis.title.x = element_text(size = 16),
+axis.title.y = element_text(size = 17) ) + ylab("Intermediate population \nsignature score")+ coord_cartesian(ylim = c(NA, 0.075))
+plot
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/AUCell_bridge.png", plot, width = 2100, height = 1250, units = "px")
+```
+
+Enrichment score per celltype on the pseudobulk
+
+```{r}
+# Differents sample per patient and timepoint
+pseudobulk = create_sc_pseudobulk(data, cells_labels = "Celltype", sample_labels = "Celltype", normalized = TRUE, file_name = "Pseudobulk_deconvolution")
+tpm_filt <-log2(pseudobulk+1)
+n_genes <- nrow(tpm_filt)
+n_samples <- ncol(tpm_filt)
+gct_df <- data.frame( Name = rownames(tpm_filt), Description = rep("na", n_genes), tpm_filt, check.names = FALSE)
+con <- file("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/Count_pseudobulk_samples.gct", open = "w")
+writeLines("#1.2", con)
+writeLines(paste(n_genes, n_samples, sep = "\t"), con)
+write.table(gct_df, con, sep = "\t", quote = FALSE, row.names = FALSE)
+close(con)
+
+
+res = run_ssGSEA2("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/Count_pseudobulk_samples.gct",
+                  output.prefix = "signature_bridge_pseudobulk",
+                  gene.set.databases = "/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/Signature_intermediate_pop.gmt",
+                  output.directory = "/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/ssGSEA",
+                  sample.norm.type = "none", 
+                  weight = 0.75, 
+                  correl.type = "rank", 
+                  statistic = "area.under.RES",
+                  output.score.type = "ES", 
+                  nperm = 1000, 
+                  min.overlap = 5, 
+                  extended.output = TRUE, 
+                  global.fdr = FALSE,
+                  log.file = "/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/run.log")
+
+
+# Download results
+score <- read.delim("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/ssGSEA/signature_bridge_pseudobulk-scores.gct", skip = 2, sep = "\t", header = TRUE, check.names = FALSE)
+en_score<-t(score[,13:16])
+colnames(en_score)<-"enrichment"
+en_score<-as.data.frame(en_score)
+en_score$sample<-rownames(en_score)
+
+#plot
+library(ggplot2)
+
+ggplot(en_score, aes(x = reorder(sample, enrichment), y = enrichment, fill = enrichment > 0)) +
+  geom_col(show.legend = FALSE, width = 0.7) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  coord_flip() +
+  scale_fill_manual(values = c("TRUE" = "#2b8cbe", "FALSE" = "#e34a33")) +
+  labs(title = "Enrichment score (ssGSEA) signature Intermediate poulation, pseudobulk",
+    x = "Celltype",y = "Enrichment score") +theme_minimal(base_size = 12)
+```
+
+#### Bulk LN-PB CD19+
+
+```{r}
+library(ssGSEA2)
+
+# Tf activity 
+
+# Transform the file format 
+# count matrix into gct file
+tpm_filt <- read.table("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Data/Dataset CLL lymph node (Sun C, et al., 2023)/count_tpm_filt.tsv", header = TRUE, row.names = 1, sep = "\t", check.names = FALSE)
+tpm_filt <-log2(tpm_filt+1)
+n_genes <- nrow(tpm_filt)
+n_samples <- ncol(tpm_filt)
+gct_df <- data.frame( Name = rownames(tpm_filt), Description = rep("na", n_genes), tpm_filt, check.names = FALSE)
+con <- file("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/Count_matrix_cd19.gct", open = "w")
+writeLines("#1.2", con)
+writeLines(paste(n_genes, n_samples, sep = "\t"), con)
+write.table(gct_df, con, sep = "\t", quote = FALSE, row.names = FALSE)
+close(con)
+
+#Run ssGSEA
+res = run_ssGSEA2("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/Count_matrix_cd19.gct",
+                  output.prefix = "signature_bridge",
+                  gene.set.databases = "/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/Signature_intermediate_pop.gmt",
+                  output.directory = "/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/ssGSEA",
+                  sample.norm.type = "none", 
+                  weight = 0.75, 
+                  correl.type = "rank", 
+                  statistic = "area.under.RES",
+                  output.score.type = "ES", 
+                  nperm = 1000, 
+                  min.overlap = 5, 
+                  extended.output = TRUE, 
+                  global.fdr = FALSE,
+                  log.file = "/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/run.log")
+
+
+# Download results
+score <- read.delim("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/ssGSEA/signature_bridge-scores.gct", skip = 2, sep = "\t", header = TRUE, check.names = FALSE)
+en_score<-t(score[,121:178])
+colnames(en_score)<-"enrichment"
+en_score<-as.data.frame(en_score)
+```
+
+```{r}
+en_score$Sample_type<-ifelse(grepl("PB", rownames(en_score))=="TRUE", "PB", "LN")
+en_score$Patient<-substr(rownames(en_score), 1, 7)
+en_score_LN<-subset(en_score, Sample_type=="LN")
+en_score_PB<-subset(en_score, Sample_type=="PB")
+summary(en_score_LN$enrichment)
+summary(en_score_PB$enrichment)
+```
+
+Boxplot comparison LN and PB
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(ggpubr)
+
+plot<-ggplot(en_score, aes(x = Sample_type, y = enrichment, fill = Sample_type)) +
+    geom_boxplot(alpha = 0.7, outlier.shape = NA) +
+    geom_jitter(width = 0.2, alpha = 0.5, size = 1.5) +
+    scale_fill_manual(values = c("PB" = "lightblue", "LN" = "darkblue")) +
+    stat_compare_means(comparisons = list(c("PB", "LN")), method = "wilcox.test", label = "p.signif",
+                       tip.length = 0.03) +
+    labs(title = "Enrichment score of the intermediate population\n signature between CD19+ PBMCs and CD19+ lymph nodes",x = "Sample Type",y = "Intermediate population signature\n enrichment score ",fill = "Sample Type") +scale_y_continuous(expand = expansion(mult = c(0.05, 0.15)))+
+    theme_minimal() +
+    theme(legend.position = "none",strip.text = element_text(size = 10) )
+plot
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/boxplot_enrichment_CD19.png", plot, width = 2100, height = 1100, units = "px")
+
+
+# Paired plot
+library(tidyverse)
+library(ggpubr)
+
+en_score$Sample_type <- factor(en_score$Sample_type, levels = c("LN", "PB"))
+en_score$Patient <- factor(en_score$Patient)
+pvals <- en_score %>%
+  select(Patient, Sample_type, enrichment) %>%
+  pivot_wider(names_from = Sample_type, values_from = enrichment) %>%
+  summarise(p = wilcox.test(PB, LN, paired = TRUE)$p.value, .groups = "drop") %>%
+  mutate(label = paste0("p = ", signif(p, 2)))
+
+plot<-ggplot(en_score, aes(x = Sample_type, y = enrichment,group = Patient, color = Patient)) +
+  geom_line(alpha = 0.7) +geom_point(size = 2) +
+  geom_text(data = pvals, aes(x = 1.5, y = Inf, label = label),vjust = 1.5, inherit.aes = FALSE, size = 3.5) +
+  labs(title = "Paired plot enrichment score Intermediate population: \nLN vs PB (paired by patient)",
+       x = "Sample type", y = "Enrichment score Intermediate population\n signature") +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.15))) +
+  theme_minimal() +theme(legend.position = "none",strip.text = element_text(size = 10))
+plot
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/pairplot_enrichment_CD19.png", plot, width = 2100, height = 1100, units = "px")
+
+```
+
+Correlation between the enrichment and TF activity
+
+```{r}
+# calculate TF activity 
+library(viper)
+tpm_filt <- read.table("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Data/Dataset CLL lymph node (Sun C, et al., 2023)/count_tpm_filt.tsv", header = TRUE, row.names = 1, sep = "\t", check.names = FALSE)
+data_log<-log2(tpm_filt+1)
+data_matrix <- as.matrix(data_log)
+regulon<-readRDS("/home/a.blanc-boekholt/Documents/NetREM/regulon_grn_CLL.rds")
+tf_activity <- viper(data_matrix, regulon, method = "scale", minsize = 25)
+
+library(dplyr)
+library(tidyr)
+library(tibble)
+
+# activity CEPBA
+cebpa <- tibble(sample = gsub("-", ".", colnames(tf_activity)), CEBPa_activity = as.numeric(tf_activity["CEBPA", ]))
+
+# Enrichment results
+en_score$Patient <- gsub("-", ".", en_score$Patient)
+rownames(en_score) <- gsub("-", ".", rownames(en_score))
+en_score$sample <-rownames(en_score)
+
+df<- merge(en_score, cebpa, by="sample")
+
+#Plot
+library(ggplot2)
+library(ggpubr)
+library(dplyr)
+library(tidyr)
+
+df$Sample_type <- factor(df$Sample_type, levels = c("PB", "LN"))
+
+cols <- c(PB = "#9DBFCC", LN = "#00008B")
+
+plot<-ggplot(df, aes(x = CEBPa_activity, y = enrichment, color = Sample_type)) +
+  geom_point(size = 2.5, alpha = 0.9) +
+  geom_smooth(aes(fill = Sample_type), method = "lm", se = TRUE,linewidth = 0.9, alpha = 0.15, show.legend = FALSE) +
+  stat_cor(method = "pearson",aes(label = paste(after_stat(r.label), after_stat(p.label), sep = "~`,`~")),
+           label.x.npc = "left", label.y.npc = "top",hjust = 0, size = 3.5, show.legend = FALSE) +
+  scale_color_manual(values = cols, name = "Sample type") +scale_fill_manual(values = cols) +
+  labs(title = "CEBPa activity and Enrichment score Intermediate population \nsignature correlation (Pearson)",
+       x = "CEBPa activity", y = "Enrichment score \nIntermediate population") +
+  theme_minimal(base_size = 13) +
+  theme(strip.text = element_text(size = 11),plot.title = element_text(size = 14),panel.grid.minor = element_blank())
+plot
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/correlation_enrichment_activity_cepba.png", plot, width = 2100, height = 1100, units = "px")
+
+# activity MYC and FOS
+
+tf <- tibble(
+  sample = gsub("-", ".", colnames(tf_activity)),
+  MYC = as.numeric(tf_activity["MYC", ]),
+  FOS = as.numeric(tf_activity["FOS", ])) %>%
+  pivot_longer(cols = c(MYC, FOS), names_to = "TF", values_to = "activity") %>%
+  mutate(TF = factor(TF, levels = c("MYC", "FOS")))
+
+en_score$Patient <- gsub("-", ".", en_score$Patient)
+rownames(en_score) <- gsub("-", ".", rownames(en_score))
+en_score$sample <- rownames(en_score)
+
+df <- merge(en_score, tf, by = "sample")
+df$Sample_type <- factor(df$Sample_type, levels = c("PB", "LN"))
+
+cols <- c(PB = "#9DBFCC", LN = "#00008B")
+
+#Plot
+plot <- ggplot(df, aes(x = activity, y = enrichment, color = Sample_type)) +
+  geom_point(size = 2.5, alpha = 0.9) +
+  geom_smooth(aes(fill = Sample_type), method = "lm", se = TRUE, linewidth = 0.9, alpha = 0.15, show.legend = FALSE) +
+  stat_cor(method = "pearson",aes(label = paste(after_stat(r.label), after_stat(p.label), sep = "~`,`~")),
+    label.x.npc = "left", label.y.npc = "top", hjust = 0, size = 3.5, show.legend = FALSE) +
+  facet_wrap(~ TF, scales = "free_x") + 
+  scale_color_manual(values = cols, name = "Sample type") +
+  scale_fill_manual(values = cols) +
+  labs(title = "MYC and FOS activity vs Enrichment score Intermediate population\nsignature correlation (Pearson)",x = "TF activity",
+    y = "Enrichment score\nIntermediate population") +theme_minimal(base_size = 13) +
+  theme(strip.text = element_text(size = 12),
+    plot.title = element_text(size = 14),
+    panel.grid.minor = element_blank(),
+    panel.spacing = unit(1.5, "lines"))
+plot
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/correlation_enrichment_activity_MYC_FOS.png", plot, width = 2600, height = 1100, units = "px")
+```
+
+## TFs signature
+
+```{r}
+auc_mtx <- read.csv(params$file_step3_p2, row.names = 1, check.names=FALSE)
+auc_mtx <- t(auc_mtx)
+auc_mtx <- as.data.frame(auc_mtx)
+rownames(auc_mtx) <- gsub("[(+)]", "", rownames(auc_mtx))
+auc_mtx[] <- lapply(auc_mtx, as.numeric)
+auc_mtx <- as.matrix(auc_mtx)
+
+data[['TF']] <- CreateAssayObject(data = auc_mtx)
+DefaultAssay(data) <- 'RNA'
+```
