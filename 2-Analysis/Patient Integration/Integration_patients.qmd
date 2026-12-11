@@ -1,0 +1,312 @@
+---
+title: "Integration patients"
+params:
+  fileP1: "~/Documents/Singlecell-R/Scripts/Matrix/CLL_Seurat_P1.rds"
+  fileP2: "~/Documents/Singlecell-R/Scripts/Matrix/CLL_Seurat_P2.rds"
+  fileP3: "~/Documents/Singlecell-R/Scripts/Matrix/CLL_Seurat_P3.rds"
+  Data_CITEseq: "~/Documents/Singlecell-R/Scripts/Matrix/CLL_Seurat_P2P3.rds"
+format: html
+editor: visual
+---
+
+## Integrate patients P2 and P3
+
+### Libraries
+
+```{r}
+library(harmony)
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(hdWGCNA)
+devtools::load_all("/home/a.blanc-boekholt/Documents/Singlecell-R/multideconv")
+```
+
+### Integration
+
+Patient 1, 2, 3
+
+```{r}
+data_p1<-readRDS(params$fileP1)
+data_p2<-readRDS(params$fileP2)
+data_p3<-readRDS(params$fileP3)
+
+data_p1$Annotation <- data_p1$final_annot
+
+data_p1$patient <- "P1"
+data_p2$patient <- "P2"
+data_p3$patient <- "P3"
+data_merged <- merge(data_p1, y = list(data_p2, data_p3),
+                       add.cell.ids = c("P1","P2", "P3"), project = "TimeCourse")
+
+data_merged[["RNA"]] <- JoinLayers(data_merged[["RNA"]])
+
+data_merged <- run_dim_red(data_merged)
+DimPlot(data_merged, group.by = "Annotation", reduction="umap")
+# Batch correction (between patient) with Harmony
+data_merged <- RunHarmony(data_merged, "patient")
+
+# no mandatory 
+data_merged <- data_merged %>% 
+    RunHarmony("patient", plot_convergence = TRUE, nclust = 50, max_iter = 10, early_stop = T)
+
+# UMAP
+data_merged <- data_merged %>%
+    RunUMAP(reduction = "harmony",  dims = 1:15)
+
+
+bridge_cells <- WhichCells(data_merged, expression = Annotation == "Bridge")
+
+DimPlot(data_merged,reduction = "umap",cells.highlight = bridge_cells,cols.highlight = "red",cols = "grey85",pt.size = 0.5)
+```
+
+Patient 2, 3
+
+```{r}
+data_p2<-readRDS(params$fileP2)
+data_p3<-readRDS(params$fileP3)
+
+data_p2$patient <- "P2"
+data_p3$patient <- "P3"
+data_merged <- merge(data_p2, y = list(data_p3),
+                       add.cell.ids = c("P2", "P3"), project = "TimeCourse")
+
+data_merged[["RNA"]] <- JoinLayers(data_merged[["RNA"]])
+
+data_merged <- run_dim_red(data_merged)
+DimPlot(data_merged, group.by = "Annotation", reduction="umap")
+# Batch correction (between patient) with Harmony
+data_merged <- RunHarmony(data_merged, "patient")
+
+# no mandatory 
+data_merged <- data_merged %>% 
+    RunHarmony("patient", plot_convergence = TRUE, nclust = 50, max_iter = 10, early_stop = T)
+
+# UMAP
+data_merged <- data_merged %>%
+    RunUMAP(reduction = "harmony",  dims = 1:15)
+
+
+bridge_cells <- WhichCells(data_merged, expression = Annotation == "Bridge")
+
+DimPlot(data_merged,reduction = "umap",cells.highlight = bridge_cells,cols.highlight = "red",cols = "grey85",pt.size = 0.5)
+```
+
+```{r}
+# Dimplot with all the celltypes and colors
+library(Seurat)
+library(ggplot2)
+library(ggpubr)
+data$Annotation<-ifelse(data$Annotation == "Bridge", "Intermediate population", data$Annotation)
+Idents(data)<-data$Annotation
+my_cols <- c(
+  "B"              = "#F2A488", # Saumon / Pêche
+  "B intermediate" = "#FFE12B", # Jaune vif
+  "B memory"       = "#5C2B14", # Marron
+  "B naive"        = "#FF7F00", # Orange
+  "Intermediate population"= "#377EB8", # Bleu
+  "CD4 T"          = "#335C22", # Vert foncé
+  "CD8 T"          = "#2CA02C", # Vert
+  "DC"             = "#4DAF4A", # Vert clair / moyen
+  "Erythroblast"   = "#00C5CD", # Cyan / Turquoise
+  "Macrophage"     = "#984EA3", # Violet
+  "Monocyte"       = "#E41A1C", # Rouge
+  "Neutrophil"     = "#99FF99", # Vert très clair
+  "NK"             = "#F781BF", # Rose
+  "Platelet"       = "#999999", # Gris
+  "T"              = "#000000"  # Noir
+)
+
+p <- DimPlot(data, reduction = "umap", cols = my_cols, pt.size = 1.2, alpha=1) + 
+  NoAxes() +  theme_classic()+
+  #theme_pubr() + 
+  theme(axis.title = element_blank(),axis.text = element_blank(),axis.ticks = element_blank(),axis.line = element_blank())
+
+umap_coords <- Embeddings(data, reduction = "umap")
+xmin <- min(umap_coords[, 1])
+xmax <- max(umap_coords[, 1])
+ymin <- min(umap_coords[, 2])
+ymax <- max(umap_coords[, 2])
+
+x_offset <- (xmax - xmin) * 0.05
+y_offset <- (ymax - ymin) * 0.05
+len_x <- (xmax - xmin) * 0.20
+len_y <- (ymax - ymin) * 0.20
+
+p_final <- p + 
+  geom_segment(aes(x = xmin - x_offset, y = ymin - y_offset, xend = xmin - x_offset + len_x, yend = ymin - y_offset),arrow = arrow(length = unit(0.15, "cm"), type = "closed"), color = "black", linewidth = 0.2, inherit.aes = FALSE) +
+  geom_segment(aes(x = xmin - x_offset, y = ymin - y_offset, xend = xmin - x_offset, yend = ymin - y_offset + len_y),arrow = arrow(length = unit(0.15, "cm"), type = "closed"), color = "black", linewidth = 0.2, inherit.aes = FALSE) +
+  annotate("text", x = xmin - x_offset + (len_x / 2), y = ymin - (y_offset * 2.2), 
+    label = "UMAP_1", size = 3, fontface = "bold") +
+  annotate("text", x = xmin - (x_offset * 2.2), y = ymin - y_offset + (len_y / 2), 
+    label = "UMAP_2", size = 3, fontface = "bold", angle = 90)
+
+print(p_final)
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/umap_merged.png", p_final, width = 2000, height = 1200, units = "px")
+
+#Subset
+library(harmony)
+data<-subset(data, subset=Annotation %in% c("B intermediate", "B naive", "B memory", "B", "Intermediate population", "Macrophage", "Monocyte"))
+
+data <- run_dim_red(data)
+data <- data %>%
+    RunUMAP(reduction = "harmony",  dims = 1:15)
+
+p <- DimPlot(data, reduction = "umap", cols = my_cols, pt.size = 0.0001) + 
+  NoAxes() +  theme_classic()+
+  #theme_pubr() + 
+  theme(axis.title = element_blank(),axis.text = element_blank(),axis.ticks = element_blank(),axis.line = element_blank())
+
+umap_coords <- Embeddings(data, reduction = "umap")
+xmin <- min(umap_coords[, 1])
+xmax <- max(umap_coords[, 1])
+ymin <- min(umap_coords[, 2])
+ymax <- max(umap_coords[, 2])
+
+x_offset <- (xmax - xmin) * 0.05
+y_offset <- (ymax - ymin) * 0.05
+len_x <- (xmax - xmin) * 0.20
+len_y <- (ymax - ymin) * 0.20
+
+p_final <- p + 
+  geom_segment(aes(x = xmin - x_offset, y = ymin - y_offset, xend = xmin - x_offset + len_x, yend = ymin - y_offset),arrow = arrow(length = unit(0.15, "cm"), type = "closed"), color = "black", linewidth = 0.2, inherit.aes = FALSE) +
+  geom_segment(aes(x = xmin - x_offset, y = ymin - y_offset, xend = xmin - x_offset, yend = ymin - y_offset + len_y),arrow = arrow(length = unit(0.15, "cm"), type = "closed"), color = "black", linewidth = 0.2, inherit.aes = FALSE) +
+  annotate("text", x = xmin - x_offset + (len_x / 2), y = ymin - (y_offset * 2.2), 
+    label = "UMAP_1", size = 3, fontface = "bold") +
+  annotate("text", x = xmin - (x_offset * 2.2), y = ymin - y_offset + (len_y / 2), 
+    label = "UMAP_2", size = 3, fontface = "bold", angle = 90)
+
+print(p_final)
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/umap_merged_subset.png", p_final, width = 2000, height = 1200, units = "px")
+```
+
+### V(D)J clones
+
+```{r}
+data_myel<-subset(data_merged, subset = (Annotation %in% c("B","B intermediate","B memory","B naive","Bridge","Macrophage", "Monocyte")))
+data_myel <- run_dim_red(data_myel)
+data_myel <- data_myel %>%
+    RunUMAP(reduction = "harmony",  dims = 1:15)
+
+# VDJ clones
+DimPlot(data_myel, reduction = "umap", group.by = "cdr3_L",cols=c("black","#12A8F5", "#E58B00", "#6A0DAD","#006400","#FF004F", "#FFE000","grey","#A6DC41"), na.value = "lightblue") + ggtitle("Clonotypes CDR3 (main CDR3) on light chain") + theme(plot.title = element_text(size = 15, hjust = 0.5))
+```
+
+New bridge annotation
+
+```{r}
+umap_coords <- Embeddings(data_myel, "umap")
+umap_df <- as.data.frame(umap_coords)
+colnames(umap_df)
+umap_df$cell <- rownames(umap_df)
+colnames(umap_df)
+
+x_min <- 3.5
+x_max <- 8
+y_min <- -2.5
+y_max <- 5
+
+umap_df$selected <- ifelse(
+  umap_df$umap_1 >= x_min & umap_df$umap_1 <= x_max &
+  umap_df$umap_2 >= y_min & umap_df$umap_2 <= y_max,
+  "Bridge",  
+  NA      
+)
+
+# Add "bridge" on final annotation
+umap_df <- umap_df %>%
+  mutate(
+    Annotation = ifelse(is.na(selected), data_myel$Annotation[cell], selected)
+  )
+
+data_myel$Annotation <- umap_df$Annotation[match(colnames(data_myel), umap_df$cell)]
+
+table(data_myel$Annotation)
+
+# Plot UMAP
+umap_df$Annotation <- data_myel$Annotation[match(umap_df$cell, colnames(data_myel))]
+
+plotumap<-ggplot(umap_df, aes(x = umap_1, y = umap_2, color = Annotation)) +
+  geom_point(size = 1) +
+  scale_color_manual(values = c("Bridge" = "red", "B" = "grey", "Macrophages" = "grey", "B naive" = "grey", "B memory" = "grey", "B intermediate" = "grey")) +
+  theme_minimal() +
+  ggtitle("Bridge B cells and macrophages")
+plotumap
+ggsave(paste0("bridge_umap_", params$patient, ".jpeg"), plotumap, width = 3000, height = 2000, units = "px")
+
+
+# Add the bridge annotaion in the complete dataset
+all(data_myel@meta.data$cell == colnames(data_myel)) # TRUE
+full_obj$Annotation <- full_obj$final_annot
+bridge_cells <- rownames(data_myel@meta.data)[data_myel@meta.data$Annotation == "Bridge"]
+full_obj$Annotation[bridge_cells] <- "Bridge"
+table(full_obj$Annotation)
+DimPlot(full_obj, group.by = "Annotation", reduction = "umap")
+#saveRDS(full_obj, file = "~/Documents/Singlecell-R/Scripts/Matrix/CLL_Seurat_P2P3.rds")
+```
+
+### Metacells
+
+Goal: reduce the object size
+
+```{r}
+data_cite<-readRDS(params$Data_CITEseq)
+data_cite<-subset(data_cite, subset = (Annotation %in% c("B","B intermediate","B memory","B naive","Bridge","Macrophage","Monocyte")))
+data_cite$sample_time <- paste(data_cite$patient, data_cite$timepoint, sep = "_")
+
+metacells = create_metacells(data_cite,
+                             labels_column = "Annotation", 
+                             samples_column = "sample_time", 
+                             exclude_cells = NULL,
+                             min_cells = 10, 
+                             k = 10, 
+                             max_shared = 2, 
+                             n_workers = 1, 
+                             min_meta = 10)
+
+metacells_seurat = Seurat::CreateSeuratObject(metacells[["Counts"]], meta.data = metacells[["Metadata"]])
+metacells_seurat$patient <- ifelse(grepl("^P2", metacells_seurat$sample_time), "P2", "P3")
+
+#UMAP
+metacells_seurat <- metacells_seurat %>% 
+    RunHarmony("patient", plot_convergence = TRUE, nclust = 50, max_iter = 10, early_stop = T)
+metacells_seurat <- metacells_seurat %>%
+    RunUMAP(reduction = "harmony",  dims = 1:15)
+DimPlot(metacells_seurat, reduction="umap", group.by="Annotation")
+```
+
+```{r}
+data_cite <- NormalizeData(data_cite)
+data_cite <- FindVariableFeatures(data_cite, selection.method = "vst", nfeatures = 2000)
+all.genes <- rownames(data_cite)
+data_cite <- ScaleData(data_cite, features = all.genes)
+data_cite <- RunPCA(data_cite, features = VariableFeatures(object = data_cite))
+data_cite <- FindNeighbors(data_cite, dims = 1:10)
+data_cite <- RunUMAP(data_cite, dims = 1:10)
+
+data_cite <- SetupForWGCNA(
+  data_cite,
+  gene_select = "fraction", # the gene selection approach
+  fraction = 0.05, # fraction of cells that a gene needs to be expressed in order to be included
+  wgcna_name = "metacells" # the name of the hdWGCNA experiment
+)
+
+metacells<-MetacellsByGroups(
+  data_cite,
+  group.by = c("sample_time"),
+  ident.group = "sample_time",
+  k = 15,
+  reduction = "pca",
+  dims = NULL,
+  assay = NULL,
+  slot = "counts",
+  layer = "counts",
+  mode = "average",
+  cells.use = NULL,
+  min_cells = 100,
+  max_shared = 15,
+  target_metacells = 50000,
+  max_iter = 5000,
+  verbose = FALSE,
+  wgcna_name = NULL)
+```

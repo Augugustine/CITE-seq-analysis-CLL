@@ -40,7 +40,7 @@ data <- data %>%
 pseudobulk = create_sc_pseudobulk(data, cells_labels = "Annotation", sample_labels = "Annotation", normalized = TRUE, file_name = "Pseudobulk_deconvolution")
 ```
 
-#### Signature generation 
+#### Signature generation
 
 StarTracer
 
@@ -220,7 +220,7 @@ data[['TF']] <- CreateAssayObject(data = auc_mtx)
 DefaultAssay(data) <- 'RNA'
 ```
 
-#### Signature generation 
+#### Signature generation
 
 ```{r}
 # Calculate the top markers
@@ -360,6 +360,134 @@ plot<-ggplot(en_score, aes(x = reorder(sample, enrichment), y = enrichment, fill
     x = "Annotation",y = "Enrichment score") +theme_minimal(base_size = 12)
 plot
 #ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/Signature_bridge_pseudobulk.png", plot, width = 2100, height = 1250, units = "px")
+```
+
+## Precursors signature
+
+```{r}
+#| message: false
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(survival)
+library(survminer)
+library(ggpubr)
+library(splines)
+library(starTracer)
+library(harmony)
+devtools::load_all("/home/a.blanc-boekholt/Documents/Singlecell-R/multideconv")
+source("functions.R")
+
+# CITE seq data patients 2 and 3 merged --> for the Intermediate population signatures 
+data<-readRDS("~/Documents/Singlecell-R/Scripts/Matrix/CLL_Seurat_P2P3.rds")
+#data<-subset(data, subset = Annotation!= "Erythroblast")
+data$Annotation<-ifelse(data$Annotation%in% c("B intermediate", "B naive", "B memory", "B"), "B cells", data$Annotation)
+data$Annotation<-ifelse(data$Annotation%in% c("CD4 T", "CD8 T", "T"), "T cells", data$Annotation)
+data$sample_time <- paste(data$patient, data$timepoint, sep = "_")
+DefaultAssay(data) <- "RNA"
+data <- subset(data, subset = Annotation%in% c("B cells","Macrophage","Bridge"))
+Idents(data) <- data$Annotation
+data$sample_time <- paste(data$patient, data$timepoint, sep = "_")
+data <- run_dim_red(data)
+data <- data %>%
+  RunUMAP(reduction = "harmony",  dims = 1:15)
+data<-FindClusters(data, resolution=0.3)
+# Add TF activity 
+auc_mtx <- read.csv("~/Documents/Singlecell-R/Scripts/Matrix/GRN_SCENIC_merge/step_3_aucell.csv", row.names = 1, check.names=FALSE)
+auc_mtx <- t(auc_mtx)
+auc_mtx <- as.data.frame(auc_mtx)
+rownames(auc_mtx) <- gsub("[(+)]", "", rownames(auc_mtx))
+auc_mtx[] <- lapply(auc_mtx, as.numeric)
+auc_mtx <- as.matrix(auc_mtx)
+
+data[['TF']] <- CreateAssayObject(data = auc_mtx)
+DefaultAssay(data) <- 'RNA'
+
+# Keep CLL cells and Bridge 
+data <- subset(data, subset = Annotation%in% c("B cells","Bridge"))
+Idents(data) <- data$Annotation
+data$sample_time <- paste(data$patient, data$timepoint, sep = "_")
+data <- run_dim_red(data)
+data <- data %>%
+  RunUMAP(reduction = "harmony",  dims = 1:15)
+Idents(data) <- data$RNA_snn_res.0.3
+```
+
+```{r}
+VlnPlot(data, assay="TF", features="CEBPA", group.by = "RNA_snn_res.0.3",pt.size = 0)
+VlnPlot(data, assay="TF", features="MYC", group.by = "RNA_snn_res.0.3",pt.size = 0)
+
+# FindMarkers
+data <- FindVariableFeatures(data, selection.method = "vst", nfeatures = 2000)
+
+res <- searchMarker(
+  x = data, #the input seurat object
+  thresh.1 = 0.5,
+  thresh.2 = NULL,
+  method = "pos", 
+  num = 50,
+  gene.use = NULL,
+  meta.data = NULL,
+  ident.use = Annotation)
+
+markers<-res[["exprs.markers"]]
+markers<-as.data.frame(markers)
+markers_genes<-rownames(markers)
+
+# Split marker genes by cluster
+top_markers_df <- res$para_frame[res$para_frame$gene %in% res$genes.markers, ]
+nrow(top_markers_df)
+length(res$genes.markers)
+# List by cluster
+markers_gene <- split(as.character(top_markers_df$gene), top_markers_df$max.X)
+str(markers_gene)
+sapply(markers_gene, length)
+
+# Plots
+DotPlot(object = data,
+    features = markers_genes) +
+  RotatedAxis()+labs(y = NULL, x = "Genes") +
+  theme(axis.text.x = element_blank(), axis.ticks.x = element_blank())
+
+# signature into gmt file
+signature <- markers_gene$'0'
+signature <- unique(c(markers_gene$'0', markers_gene$'1'))
+gmt <- data.frame(signature_name = "Precursors", description = "NA", genes = I(list(signature)))
+
+write.table(data.frame("Precursors","NA", t(signature)),
+  file = "/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/Signature_precursors.gmt",sep = "\t",quote = FALSE,row.names = FALSE,col.names = FALSE)
+```
+
+#### Signature validation
+
+AUCell
+
+```{r}
+library(AUCell)
+geneSets<-signature
+counts <- GetAssayData(data, slot = "data", assay="RNA")
+cells_rankings <- AUCell_buildRankings(
+  counts, plotStats = FALSE)
+cells_AUC <- AUCell_calcAUC(geneSets, cells_rankings)
+
+#png("~/Documents/Singlecell-R/Scripts/Plots/thresholds_cite.png", width = 1200, height = 1000)
+par(cex = 3, cex.axis = 1.6, cex.lab = 1.4,cex.main = 1.8)
+cells_assignment <- AUCell_exploreThresholds(cells_AUC, plotHist=TRUE, assign=TRUE)
+#dev.off()
+
+# AUCell score = signature activity per cell
+AUC<-getAUC(cells_AUC)
+AUC<-t(AUC)
+#Color the cell with higher AUC score than the thresholds
+#thre<-cells_assignment[["geneSet"]][["aucThr"]][["selected"]] 
+# Add the signature activity in teh seurat object
+data <- AddMetaData(data, metadata = AUC)
+
+#Violin plot
+plot<-ggplot(data@meta.data, aes(x = RNA_snn_res.0.3, y = geneSet, fill = RNA_snn_res.0.3)) +geom_boxplot(width = 0.1, outlier.shape = NA) + theme_classic() + theme(axis.text.x = element_text(angle = 45, hjust = 1, size=14), axis.text.y=element_text(size = 14), axis.title.x = element_text(size = 16),
+axis.title.y = element_text(size = 17) ) + ylab("Intermediate population \nsignature score") + coord_cartesian(ylim = c(NA, 0.25))
+plot
+#ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/AUCell_bridge.png", plot, width = 2100, height = 1250, units = "px")
 ```
 
 ## Enrichment score bulk dataset
@@ -647,7 +775,7 @@ plot
 ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/pairplot_enrichment_CD19_TF.png", plot, width = 2100, height = 1100, units = "px")
 ```
 
-#### LN-BN CD19: correlation 
+#### LN-BN CD19: correlation
 
 Correlation between enrichment score based on the TFs signature and genes signature
 
@@ -768,7 +896,6 @@ library(dplyr)
 # Download results
 score <- read.delim("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/ssGSEA/signature_bridge_pbmc-scores.gct", skip = 2, sep = "\t", header = TRUE, check.names = FALSE)
 en_score<-t(score[,1341:2008]) # if signature_bridge_pbmc used 
-#en_score<-t(score[,1435:2149]) # if signature_bridge_pbmc_all_treatment used 
 colnames(en_score)<-"enrichment"
 en_score<-as.data.frame(en_score)
 en_score$participant_id<-rownames(en_score)
@@ -779,18 +906,6 @@ clin$participant_id<-gsub("-", ".", clin$participant_id)
 # Same IDs
 data <- merge(clin, en_score, by= "participant_id")
 dim(data)
-
-# Box plot comparing 2 conditions
-comparisons <- list(c("Untreated", "Treated"))
-
-p1 <- ggplot(data, aes(x = treatment_status_at_samp, y = enrichment)) +
-  geom_violin(trim = FALSE, alpha = 0.6) +
-  geom_boxplot(width = 0.1, outlier.shape = NA) +
-  stat_compare_means(comparisons = comparisons, method = "wilcox.test", size = 6) +
-  theme_classic() +
-  xlab("Treatment") + ylab("Intermediate population signature enrichment score")
-p1
-
 
 # Survival curve
 data$OS_event <- ifelse(data$vital_status == "alive", 0, 1)
@@ -817,8 +932,9 @@ print(plot, newpage = FALSE)
 dev.off()
 
 # Cox model with Spline 
-fit_cox <- coxph(Surv(os_days, OS_event) ~ pspline(enrichment, df = 4), 
-  data = data)
+fit_cox <- coxph(Surv(os_days, OS_event) ~ pspline(enrichment, df = 2), data = data)
+print(fit_cox)
+anova(fit_cox)
 
 # Log-Hazard
 out_file <- "/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/cox_plot_pbmc_signature_genes.png"
@@ -830,10 +946,68 @@ abline(h = 0, lty = 2, col = "gray")
 dev.off()
 ```
 
+```{r}
+library(timeROC)
+# C-index de Harrell
+concordance(Surv(os_days, OS_event) ~ enrichment, data = data, reverse = TRUE)
+cox <- coxph(Surv(os_days, OS_event) ~ enrichment, data = data)
+summary(cox)    # HR, p-value, concordance (C-index)
+cox.zph(cox)
+survdiff(Surv(os_days, OS_event) ~ enrichment_group, data = data)
+
+# ROC and AUC
+temps <- unique(quantile(data$os_days[data$OS_event == 1], probs = seq(0.1, 0.9, 0.1)))
+roc <- timeROC(T = data$os_days, delta = data$OS_event, marker = data$enrichment,
+               cause = 1, times = temps)
+plot(roc$times, roc$AUC, type = "l", pch = 19, ylim = c(0.4, 1), col = "blue", lwd=2,
+     main = "Predictive performance of the Intermediate population enrichment score over time", xlab = "Time (days)", ylab = "AUC") 
+abline(h = 0.5, lty = 2, col = "grey")
+
+out_file <-"/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/AUC_survival_genes.png"
+png(out_file, width = 1100, height = 800, units = "px", res = 150)
+plot(roc$times, roc$AUC, type = "l", pch = 19, ylim = c(0.4, 1), col = "blue", lwd=2,
+     main = "Predictive performance of the Intermediate population \nenrichment score over time", xlab = "Time (days)", ylab = "AUC") 
+abline(h = 0.5, lty = 2, col = "grey")
+dev.off()
+
+roc <- timeROC(T = data$os_days, delta = data$OS_event, marker = data$enrichment,
+               cause = 1, times = c(1000, 2000, 3000, 4000))
+roc$AUC 
+plot<-plot(roc, time = 3000, main = "ROC curve of the Intermediate population enrichment score for overall survival at 3000 days", xlab = "Specificity", ylab = "Sensivity")
+plot
+out_file <-"/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/ROC_3000days_survival_genes.png"
+png(out_file, width = 1100, height = 800, units = "px", res = 150)
+plot(roc, time = 3000, main = "ROC curve of the Intermediate population enrichment score for overall survival at 3000 days", xlab = "Specificity", ylab = "Sensivity")
+dev.off()
+```
+
 Comparison between treatment naive and treated sample
 
 ```{r}
+# Download results
+score <- read.delim("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Matrix/ssGSEA/signature_bridge_pbmc_all_treatment-scores.gct", skip = 2, sep = "\t", header = TRUE, check.names = FALSE)
+en_score<-t(score[,1435:2149])
+colnames(en_score)<-"enrichment"
+en_score<-as.data.frame(en_score)
+en_score$participant_id<-rownames(en_score)
 
+clin <- read.delim("~/Documents/Singlecell-R/Scripts/Data/Dataset CLL-map (Knisbacher, B. A., et al. 2022)/participants.tsv", header = TRUE, sep = "\t",quote = "", comment.char = "",fill = TRUE, check.names = FALSE, stringsAsFactors = FALSE, na.strings = c("", "NA", "N/A"))
+clin$participant_id<-gsub("-", ".", clin$participant_id)
+
+# Same IDs
+data <- merge(clin, en_score, by= "participant_id")
+dim(data)
+
+# Box plot comparing 2 conditions
+comparisons <- list(c("Untreated", "Treated"))
+
+p1 <- ggplot(data, aes(x = treatment_status_at_samp, y = enrichment)) +
+  geom_violin(trim = FALSE, alpha = 0.6) +
+  geom_boxplot(width = 0.1, outlier.shape = NA) +
+  stat_compare_means(comparisons = comparisons, method = "wilcox.test", size = 6) +
+  theme_classic() +
+  xlab("Treatment") + ylab("Intermediate population signature enrichment score")
+p1
 ```
 
 #### PBMC cohort: TFs signature
@@ -943,6 +1117,18 @@ termplot(fit_cox, se = TRUE,col.term = "#D55E00",
   main = "Cox model: Intermediate population signature\n enrichment score")
 abline(h = 0, lty = 2, col = "gray")
 #dev.off()
+
+# ROC
+library(timeROC)
+concordance(fit_cox)
+cox <- coxph(Surv(os_days, OS_event) ~ enrichment, data = data)
+summary(cox)    # HR, p-value, concordance (C-index)
+cox.zph(cox)
+survdiff(Surv(os_days, OS_event) ~ enrichment_group, data = data)
+roc <- timeROC(T = data$os_days, delta = data$OS_event, marker = data$enrichment,
+               cause = 1, times = c(1000, 2000, 3000, 4000))
+roc$AUC 
+plot(roc, time = 3000)
 ```
 
 #### PBMC cohort: TFs soustraction
@@ -1005,6 +1191,40 @@ termplot(fit_cox, se = TRUE,col.term = "#D55E00",
   col.se = "#2E9FDF", xlab = "Intermediate population signature enrichment score", ylab = "Log Hazard Ratio",
   main = "Cox model: Intermediate population signature\n enrichment score")
 abline(h = 0, lty = 2, col = "gray")
+#dev.off()
+
+
+library(timeROC)
+# C-index de Harrell
+concordance(Surv(os_days, OS_event) ~ TF, data = data, reverse = TRUE)
+cox <- coxph(Surv(os_days, OS_event) ~ TF, data = data)
+summary(cox)    # HR, p-value, concordance (C-index)
+cox.zph(cox)
+survdiff(Surv(os_days, OS_event) ~ TF_group, data = data)
+
+# ROC and AUC
+temps <- unique(quantile(data$os_days[data$OS_event == 1], probs = seq(0.1, 0.9, 0.1)))
+roc <- timeROC(T = data$os_days, delta = data$OS_event, marker = data$TF,
+               cause = 1, times = temps)
+plot(roc$times, roc$AUC, type = "l", pch = 19, ylim = c(0.4, 1), col = "blue", lwd=2,
+     main = "Predictive performance of the Intermediate population enrichment score over time", xlab = "Time (days)", ylab = "AUC") 
+abline(h = 0.5, lty = 2, col = "grey")
+
+out_file <-"/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/AUC_survival_genes.png"
+#png(out_file, width = 1100, height = 800, units = "px", res = 150)
+plot(roc$times, roc$AUC, type = "l", pch = 19, ylim = c(0.4, 1), col = "blue", lwd=2,
+     main = "Predictive performance of the Intermediate population \nenrichment score over time", xlab = "Time (days)", ylab = "AUC") 
+abline(h = 0.5, lty = 2, col = "grey")
+#dev.off()
+
+roc <- timeROC(T = data$os_days, delta = data$OS_event, marker = data$TF,
+               cause = 1, times = c(1000, 2000, 3000, 4000))
+roc$AUC 
+plot<-plot(roc, time = 3000, main = "ROC curve of the Intermediate population enrichment score for overall survival at 3000 days", xlab = "Specificity", ylab = "Sensivity")
+plot
+out_file <-"/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/ROC_3000days_survival_genes.png"
+#png(out_file, width = 1100, height = 800, units = "px", res = 150)
+plot(roc, time = 3000, main = "ROC curve of the Intermediate population enrichment score for overall survival at 3000 days", xlab = "Specificity", ylab = "Sensivity")
 #dev.off()
 ```
 
