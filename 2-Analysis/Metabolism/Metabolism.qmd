@@ -1,0 +1,125 @@
+---
+title: "Metabolic analysis"
+format: html
+editor: visual
+---
+
+```{r}
+#| message: false
+library(Seurat)
+library(ggplot2)
+library(dplyr)
+library(ggpubr)
+library(harmony)
+library(METAFlux)
+devtools::load_all("/home/a.blanc-boekholt/Documents/Singlecell-R/multideconv")
+source("functions.R")
+
+# CITE seq data patients 2 and 3 merged --> for the Intermediate population signatures 
+data<-readRDS("~/Documents/Singlecell-R/Scripts/Matrix/CLL_Seurat_P2P3.rds")
+data$Annotation<-ifelse(data$Annotation%in% c("B intermediate", "B naive", "B memory", "B"), "B cells", data$Annotation)
+data$Annotation<-ifelse(data$Annotation%in% c("CD4 T", "CD8 T", "T"), "T cells", data$Annotation)
+data$sample_time <- paste(data$patient, data$timepoint, sep = "_")
+DefaultAssay(data) <- "RNA"
+data <- subset(data, subset = Annotation%in% c("B cells","Macrophage","Bridge", "Monocyte"))
+Idents(data) <- data$Annotation
+data$sample_time <- paste(data$patient, data$timepoint, sep = "_")
+data <- run_dim_red(data)
+data <- data %>%
+  RunUMAP(reduction = "harmony",  dims = 1:15)
+
+# Pseudobulk
+pseudobulk = create_sc_pseudobulk(data, cells_labels = "Annotation", sample_labels = "Annotation", normalized = TRUE, file_name = "Pseudobulk_deconvolution")
+```
+
+```{r}
+library(osqp)
+#sample code for 4 clusters in multiple patients
+obj.list <- SplitObject(data, split.by = "sample_time")
+for (i in c(1:length(obj.list))){
+sc<-obj.list[[i]]
+mean_exp=edit_calculate_avg_exp(myseurat = sc, myident = 'Annotation',n_bootstrap=50,seed=1)
+scores<-calculate_reaction_score(data=mean_exp)
+#g=round(table(sc$Cell_type)/nrow(sc@meta.data),3)
+g=table(sc$Annotation)/nrow(sc@meta.data)
+print(g)
+flux=compute_sc_flux(num_cell = 4, fraction =c(g[1],g[2],g[3],g[4]), fluxscore=scores, medium = human_blood)
+#saveRDS(flux, paste0("object",i,".rds"))
+}
+```
+
+```{r}
+glucose<-data.frame(glucose=flux[grep("HMR_9034",rownames(flux)),]) glucose
+glucose$celltype=rownames(glucose)
+long_glucose=reshape2::melt(glucose,id.vars='celltype')
+ggplot(long_glucose,aes(y=-value,x=celltype))+geom_boxplot()+ggtitle("Glucose uptake level for different cell types")+xlab("")+ylab("Glucose uptake scores")+ theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
+```
+
+```{r}
+library(tidyr)
+flux_df <- as.data.frame(flux)
+boot_cols <- grep("^V[0-9]+$", colnames(flux_df), value = TRUE)
+
+df_long <- flux_df %>%
+  mutate(raw_row = rownames(flux_df)) %>%
+  rowwise() %>%
+  mutate(flux_med = median(c_across(all_of(boot_cols)), na.rm = TRUE)) %>%
+  ungroup() %>%
+  select(raw_row, flux_med)
+
+df_parsed <- df_long %>%
+  mutate(celltype = sub("^(celltype [0-9]+|[^ ]+)\\s+(.*)$", "\\1", raw_row),
+    reaction = sub("^(celltype [0-9]+|[^ ]+)\\s+(.*)$", "\\2", raw_row))
+
+vraie_liste <- levels(Idents(data))
+df_parsed <- df_parsed %>%
+   mutate(ct_num = as.integer(sub("^celltype\\s+", "", celltype)),
+          celltype = ifelse(!is.na(ct_num), vraie_liste[ct_num], celltype))
+
+# Rows = reactions, columns = celltypes
+mat_rxn_by_ct <- df_parsed %>%
+  select(reaction, celltype, flux_med) %>%
+  distinct(reaction, celltype, .keep_all = TRUE) %>%
+  pivot_wider(names_from = celltype, values_from = flux_med, values_fill = 0) %>%
+  as.data.frame()
+
+rownames(mat_rxn_by_ct) <- mat_rxn_by_ct$reaction
+mat_rxn_by_ct$reaction <- NULL
+mat_rxn_by_ct <- as.matrix(mat_rxn_by_ct)
+
+#compute pathway level activity for all samples
+pathway<-unique(unlist(human_gem$SUBSYSTEM))
+pathway_score<-list()
+for (i in pathway){
+path=i
+activity_score<-c()
+for (d in 1:ncol(mat_rxn_by_ct)){
+activity_score[d]<-mean(abs(mat_rxn_by_ct[which(unlist(human_gem$SUBSYSTEM)==i),d]))
+} 
+pathway_score[[i]]<-activity_score
+}
+
+all_pathway_score<-as.data.frame(do.call(rbind,pathway_score))
+colnames(all_pathway_score) <- colnames(mat_rxn_by_ct)
+
+# Z-score
+row_sd <- apply(all_pathway_score, 1, sd, na.rm = TRUE)
+mat_valid <- all_pathway_score[!is.na(row_sd) & row_sd > 0, , drop = FALSE]
+zscore_rows <- t(scale(t(mat_valid)))
+
+mapal <- colorRampPalette(RColorBrewer::brewer.pal(11,"RdBu"))(256)
+plot<-pheatmap(t(zscore_rows), cluster_rows = TRUE, cluster_cols = TRUE, show_colnames =F,
+  color = rev(mapal), fontsize_row = 25, fontsize_col = 10, main = "Metabolic flux", angle_col = "45")
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/METAflux_sc.png", plot, width = 4000, height = 2000, units = "px", bg="white")
+
+reaction<-force(human_gem)
+
+# Focus on the flux in Bridge 
+zscore_rows_bridge <- t(zscore_rows[zscore_rows[, "Bridge"] > 0.5, , drop = FALSE])
+
+mapal <- colorRampPalette(RColorBrewer::brewer.pal(11,"RdBu"))(256)
+plot<-pheatmap(zscore_rows_bridge, cluster_rows = TRUE, cluster_cols = T, 
+  color = rev(mapal), fontsize_row = 15, fontsize_col = 12, main = "Metabolic flux", angle_col = "315")
+#plot_padded <- gtable_add_padding(plot$gtable, padding = unit(c(0.5, 5, 0.5, 10), "cm"))
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/METAflux_sc_bridge.png", plot, width = 5500, height = 2000, units = "px", bg="white")
+```
