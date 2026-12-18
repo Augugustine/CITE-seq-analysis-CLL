@@ -377,7 +377,7 @@ Convert_Seurat_Anndata <- function(seuratobj, output, raw = FALSE) {
   Convert(paste0(output, ".h5Seurat"),dest = "h5ad",overwrite = TRUE)
 }
 
-# ── AF per timepoint: CellSNP lite results, pileup ──────────────────────────
+# AF per timepoint: CellSNP lite results, pileup
 process_timepoint <- function(tp) {
   cat("\n=== Processing", tp, "===\n")
   
@@ -422,4 +422,63 @@ process_timepoint <- function(tp) {
 }
 
 
+# Intersection nodes between Influence graph and data for BoNesis
+intersection_grn <- function(data, grn) {
+  # Genes data 
+  data<-data[,-1]
+  genes_data <- colnames(data)
+  # Nodes GRN
+  nodes_grn <- unique(c(as.character(grn$source),
+                        as.character(grn$target)))
+  # Intersection
+  common_nodes <- intersect(genes_data, nodes_grn)
+  # Recap
+  cat("Genes in data :", length(genes_data), "\n")
+  cat("Nodes in GRN      :", length(nodes_grn), "\n")
+  cat("Commons nodes          :", length(common_nodes), "\n")
+  cat(sprintf("GRN cover : %.2f%%\n",
+              100 * length(common_nodes) / length(nodes_grn)))
+  cat(sprintf("Data cover : %.2f%%\n",
+              100 * length(common_nodes) / length(genes_data)))
+  return(list(
+    common_nodes = common_nodes,
+    genes_data = genes_data,
+    nodes_grn = nodes_grn,
+    missing_in_grn = setdiff(genes_data, nodes_grn),
+    missing_in_data = setdiff(nodes_grn, genes_data)
+  ))
+}
 
+
+# METAflux for Seurat 5
+generate_boots2 <- function(celltype, n) {
+  dt <- data.frame(cluster = celltype, id = 1:length(celltype))
+  index <- do.call(cbind, sapply(1:n, function(x) {
+    splits <- dt %>%
+      group_by(cluster) %>%
+      sample_n(dplyr::n(), replace = TRUE) %>%
+      ungroup() %>%
+      dplyr::select("id")
+  }))
+  return(index)
+}
+
+get_ave_exp2 <- function(i, myseurat, samples,myident) {
+  meta.data=myseurat@meta.data[samples[,i],]
+  rownames(meta.data) = make.unique(rownames(meta.data))
+  sample <-myseurat[["RNA"]]$counts[,samples[,i]]
+  colnames(sample) = make.unique(colnames(sample))
+  SeuratObject<-suppressWarnings(
+    CreateSeuratObject(count=sample,meta.data = meta.data))
+  SeuratObject<-NormalizeData(SeuratObject,verbose = FALSE)
+  ave<-AverageExpression(SeuratObject,group.by = myident,return.seurat = T)[["RNA"]]$data
+  return(ave)
+}
+
+calculate_avg_exp2 <- function(myseurat,myident,n_bootstrap,seed) {
+  set.seed(seed)
+  samples=generate_boots2(myseurat@meta.data[,myident],n_bootstrap)
+  exp <- lapply(1:n_bootstrap,get_ave_exp2,myseurat,samples,myident)
+  exp <- do.call(cbind, exp)
+  return(exp)
+}
