@@ -12,8 +12,13 @@ library(dplyr)
 library(ggpubr)
 library(harmony)
 library(METAFlux)
-devtools::load_all("/home/a.blanc-boekholt/Documents/Singlecell-R/multideconv")
+library(osqp)
+library(tidyr)
+library(pheatmap)
+#devtools::load_all("/home/a.blanc-boekholt/Documents/Singlecell-R/multideconv")
 source("functions.R")
+library(pheatmap)
+library(RColorBrewer)
 
 # CITE seq data patients 2 and 3 merged --> for the Intermediate population signatures 
 data<-readRDS("~/Documents/Singlecell-R/Scripts/Matrix/CLL_Seurat_P2P3.rds")
@@ -28,42 +33,284 @@ data <- run_dim_red(data)
 data <- data %>%
   RunUMAP(reduction = "harmony",  dims = 1:15)
 
+data <-readRDS("../Matrix/CLL_Seurat_P2P3_subset.rds")
+
 # Pseudobulk
-pseudobulk = create_sc_pseudobulk(data, cells_labels = "Annotation", sample_labels = "Annotation", normalized = TRUE, file_name = "Pseudobulk_deconvolution")
+#pseudobulk = create_sc_pseudobulk(data, cells_labels = "Annotation", sample_labels = "Annotation", normalized = TRUE, file_name = "Pseudobulk_deconvolution")
 ```
 
 ```{r}
-library(osqp)
 #sample code for 4 clusters in multiple patients
 obj.list <- SplitObject(data, split.by = "sample_time")
 for (i in c(1:length(obj.list))){
 sc<-obj.list[[i]]
-mean_exp=edit_calculate_avg_exp(myseurat = sc, myident = 'Annotation',n_bootstrap=50,seed=1)
+mean_exp=calculate_avg_exp2(myseurat = sc, myident = 'Annotation',n_bootstrap=50,seed=1)
 scores<-calculate_reaction_score(data=mean_exp)
 #g=round(table(sc$Cell_type)/nrow(sc@meta.data),3)
 g=table(sc$Annotation)/nrow(sc@meta.data)
 print(g)
 flux=compute_sc_flux(num_cell = 4, fraction =c(g[1],g[2],g[3],g[4]), fluxscore=scores, medium = human_blood)
-#saveRDS(flux, paste0("object",i,".rds"))
+saveRDS(flux, paste0("object",i,".rds"))
 }
 ```
 
+Dataframe fusion: timepoint and patient
+
 ```{r}
-glucose<-data.frame(glucose=flux[grep("HMR_9034",rownames(flux)),]) glucose
+library(dplyr)
+library(purrr)
+
+name_condition <- names(obj.list)
+real_names <- levels(Idents(data))
+
+flux_list <- lapply(seq_along(name_condition), function(i) {
+  name_cond <- name_condition[i]
+  flux_i <- as.data.frame(readRDS(paste0("object", i, ".rds")))
+  rn <- rownames(flux_i)
+  
+  # Change name celltype
+  for (k in seq_along(real_names)) {
+    pattern <- paste0("^celltype[ _]?", k, "(?=\\s|$)")
+    rn <- sub(pattern, real_names[k], rn, perl = TRUE)
+  }
+  rownames(flux_i) <- rn
+  
+  # Mean
+  num_cols <- sapply(flux_i, is.numeric)
+  flux_i[[name_cond]] <- rowMeans(flux_i[, num_cols, drop = FALSE], na.rm = TRUE)
+  return(flux_i)
+})
+
+names(flux_list) <- name_condition
+tables_mean <- imap(flux_list, function(df, name_cond) {
+  df %>%
+    mutate(id_ligne = rownames(df)) %>%
+    select(id_ligne, all_of(name_cond))
+})
+
+flux <- reduce(tables_mean, full_join, by = "id_ligne") %>%
+  as.data.frame()
+
+rownames(flux) <- flux$id_ligne
+flux$id_ligne <- NULL
+```
+
+```{r}
+glucose<-data.frame(glucose=flux[grep("HMR_0197",rownames(flux)),])
 glucose$celltype=rownames(glucose)
 long_glucose=reshape2::melt(glucose,id.vars='celltype')
 ggplot(long_glucose,aes(y=-value,x=celltype))+geom_boxplot()+ggtitle("Glucose uptake level for different cell types")+xlab("")+ylab("Glucose uptake scores")+ theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust=1))
 ```
 
+Heatmap per timepoint
+
 ```{r}
-library(tidyr)
 flux_df <- as.data.frame(flux)
-boot_cols <- grep("^V[0-9]+$", colnames(flux_df), value = TRUE)
+timepoints <- sub("^[^_]+_", "", colnames(flux_df))
+tp_uniques <- unique(grep("^D[0-9]+$", timepoints, value = TRUE))
+
+# Mean patients
+flux_tp <- sapply(tp_uniques, function(tp) {
+  cols_tp <- colnames(flux_df)[timepoints == tp]
+  rowMeans(flux_df[, cols_tp, drop = FALSE], na.rm = TRUE)
+})
+
+flux_tp <- as.data.frame(flux_tp, check.names = FALSE)
+rownames(flux_tp) <- rownames(flux_df)
+
+tp_cols <- c("D1", "D4", "D8", "D11", "D14")
+
+df_long <- as.data.frame(flux_tp) %>%
+    rownames_to_column("raw_row") %>%
+    mutate(reaction = sub("^.*\\s+([^\\s]+)$", "\\1", raw_row), celltype = trimws(sub("\\s+[^\\s]+$", "", raw_row))) %>%
+    pivot_longer(cols = all_of(tp_cols), names_to = "timepoint", values_to = "flux")
+
+df_long <- df_long %>%
+  filter(!(celltype == "Bridge" & timepoint == "D1"))
+
+# Mean score flux
+gem_map <- tibble( reaction = unlist(human_gem$ID), pathway  = unlist(human_gem$SUBSYSTEM)) %>% distinct()
+
+pw_tp_score <- df_long %>%
+    inner_join(gem_map, by = "reaction") %>%
+    group_by(pathway, celltype, timepoint) %>%
+    summarise(flux_score = mean(abs(flux), na.rm = TRUE), .groups = "drop")
+
+# Z-score per pathway
+pw_tp_z <- pw_tp_score %>%
+    group_by(pathway) %>%
+    mutate(sd_pw  = sd(flux_score, na.rm = TRUE),z_score = ifelse(sd_pw > 0, (flux_score - mean(flux_score, na.rm = TRUE)) / sd_pw, 0)) %>%
+    ungroup()
+
+# Top 15 pathways most variables
+top_pw <- pw_tp_z %>%
+    group_by(pathway) %>%
+    summarise(var_score = var(z_score, na.rm = TRUE), .groups = "drop") %>%
+    slice_max(var_score, n = 30) %>%
+    pull(pathway)
+
+df_plot <- pw_tp_z %>%
+    filter(pathway %in% top_pw) %>%
+    mutate(timepoint = factor(timepoint, levels = tp_cols),
+        pathway= factor(pathway, levels = rev(top_pw)))
+
+# top 15 higher in Bridge 
+top_pw <- pw_tp_z %>%
+  filter(celltype == "Bridge", !(timepoint == "D1")) %>% # retire D1 si présent
+  group_by(pathway) %>%
+  summarise(mean_z = mean(z_score, na.rm = TRUE), .groups = "drop") %>%
+  slice_max(mean_z, n = 30) %>%
+  pull(pathway)
+
+df_plot <- pw_tp_z %>%
+  filter(pathway %in% top_pw, !(celltype == "Bridge" & timepoint == "D1")) %>%
+  mutate(
+    timepoint = factor(timepoint, levels = tp_cols),
+    pathway   = factor(pathway, levels = rev(top_pw)))
+
+# Dotplot
+plot<-ggplot(df_plot, aes(x = timepoint, y = pathway, size = flux_score, color = z_score)) + geom_point(alpha = 0.92) +
+    facet_wrap(~ celltype, nrow = 1) + scale_color_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", midpoint = 0, name = "Z-score") + scale_size_continuous(range = c(1.5, 8), name = "Score |flux|") +
+    labs(title = "Pathway activity (Z-score) by cell type and time point", x = "Timepoint", y = NULL) +
+    theme_bw(base_size = 11) + theme(axis.text.x = element_text(angle = 45, hjust = 1), panel.grid.minor = element_blank())
+plot
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/METAflux_sc_dotplot_timepoint.png", plot, width = 3000, height = 2000, units = "px", bg = "white")
+
+# Timepoint trajectory
+top6 <- head(top_pw, 6)
+plot<-ggplot(filter(df_plot, pathway %in% top6), aes(x = timepoint, y = z_score, color = celltype, group = celltype)) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey60") +
+    geom_line(linewidth = 1) + geom_point(size = 2.2) + facet_wrap(~ pathway, ncol = 3, scales = "free_y") +
+    labs(title = "Changes in the Z-score over time by cell type", x = "Timepoint", y = "Z-score") +
+    theme_bw(base_size = 11)
+plot
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/METAflux_sc_trajecteory_timepoint.png", plot, width = 3000, height = 2000, units = "px", bg = "white")
+```
+
+Heatmap per patients
+
+Heatmap patient and timepoint merged
+
+```{r}
+flux_df <- as.data.frame(flux)
+boot_cols <- grep("^P", colnames(flux_df), value = TRUE)
+
+# Mean timepoint and patient
+df_long <- flux_df %>%
+  mutate( raw_row = rownames(flux_df), flux_med = rowMeans(across(all_of(boot_cols)), na.rm = TRUE)) %>%
+  select(raw_row, flux_med)
+
+# separate reaction and celltype
+df_parsed <- df_long %>%
+  mutate(celltype = trimws(sub("\\s+[^\\s]+$", "", raw_row)), reaction = sub("^.*\\s+([^\\s]+)$", "\\1", raw_row))
+
+# Rows = reactions, columns = celltypes
+mat_rxn_by_ct <- df_parsed %>%
+  select(reaction, celltype, flux_med) %>%
+  distinct(reaction, celltype, .keep_all = TRUE) %>%
+  pivot_wider(names_from = celltype, values_from = flux_med, values_fill = 0) %>%
+  as.data.frame()
+
+rownames(mat_rxn_by_ct) <- mat_rxn_by_ct$reaction
+mat_rxn_by_ct$reaction <- NULL
+mat_rxn_by_ct <- as.matrix(mat_rxn_by_ct)
+
+# Compute pathway level activity for all celltypes
+pathway <- unique(unlist(human_gem$SUBSYSTEM))
+pathway_score <- list()
+for (i in pathway) {
+  activity_score <- numeric(ncol(mat_rxn_by_ct))
+  rxns_in_pw <- unlist(human_gem$ID)[which(unlist(human_gem$SUBSYSTEM) == i)]
+  matched_rxns <- intersect(rownames(mat_rxn_by_ct), rxns_in_pw)
+  for (d in seq_len(ncol(mat_rxn_by_ct))) {
+    if (length(matched_rxns) == 0) {
+      activity_score[d] <- NA_real_
+    } else {
+      activity_score[d] <- mean(abs(mat_rxn_by_ct[matched_rxns, d]), na.rm = TRUE)
+    }
+  }
+  pathway_score[[i]] <- activity_score
+}
+
+all_pathway_score <- as.data.frame(do.call(rbind, pathway_score))
+rownames(all_pathway_score) <- pathway
+colnames(all_pathway_score) <- colnames(mat_rxn_by_ct)
+
+# Z-score per pathway
+celltypes_ok <- levels(Idents(data))
+all_pathway_score <- all_pathway_score[, intersect(colnames(all_pathway_score), celltypes_ok), drop = FALSE]
+row_sd <- apply(all_pathway_score, 1, sd, na.rm = TRUE)
+mat_valid <- all_pathway_score[!is.na(row_sd) & row_sd > 0, , drop = FALSE]
+zscore_rows <- t(scale(t(mat_valid)))
+
+mapal <- colorRampPalette(RColorBrewer::brewer.pal(11, "RdBu"))(256)
+
+# Heatmap global
+plot <- pheatmap(t(zscore_rows), cluster_rows = TRUE, cluster_cols = T, show_colnames = F,
+  color = rev(mapal), fontsize_row = 25, fontsize_col = 10, main = "Metabolic flux", angle_col = "45")
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/METAflux_sc.png", plot, width = 4000, height = 2000, units = "px", bg = "white")
+plot
+reaction <- force(human_gem)
+
+# Focus on Bridge
+if ("Bridge" %in% colnames(zscore_rows)) {
+  bridge_idx <- which(!is.na(zscore_rows[, "Bridge"]) & zscore_rows[, "Bridge"] > 1)
+  zscore_rows_bridge <- t(zscore_rows[bridge_idx, , drop = FALSE])
+
+  plot <- pheatmap(zscore_rows_bridge, cluster_rows = TRUE, cluster_cols = TRUE, color = rev(mapal), fontsize_row = 15,
+    fontsize_col = 12, main = "Metabolic flux", angle_col = "45")
+  ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/METAflux_sc_bridge.png", plot, width = 5500, height = 2000, units = "px", bg = "white")
+}
+
+# Celltype 
+vraie_liste <- colnames(zscore_rows)
+ct_subset <- intersect(c("B cells", "Macrophage", "Bridge", "Monocyte"), vraie_liste)
+if (length(ct_subset) == 0) ct_subset <- vraie_liste[seq_len(min(4, length(vraie_liste)))]
+
+ct2_name <- if ("Bridge" %in% vraie_liste) "Bridge" else vraie_liste[min(4, length(vraie_liste))]
+
+# Top 
+top_pw_ct2 <- names(sort(zscore_rows[, ct2_name], decreasing = TRUE))[1:30]
+
+# Scores
+df_dot <- as.data.frame(zscore_rows[top_pw_ct2, ct_subset, drop = FALSE]) %>%
+  mutate(pathway = rownames(.)) %>%
+  pivot_longer(cols = -pathway, names_to = "celltype", values_to = "z_score") %>%
+  left_join(
+    as.data.frame(all_pathway_score[top_pw_ct2, ct_subset, drop = FALSE]) %>%
+      mutate(pathway = rownames(.)) %>%
+      pivot_longer(cols = -pathway, names_to = "celltype", values_to = "flux_score"),
+    by = c("pathway", "celltype")) %>%
+  mutate( pathway = factor(pathway, levels = rev(top_pw_ct2)), celltype = factor(celltype, levels = ct_subset))
+
+plot<-ggplot(df_dot, aes(x = celltype, y = pathway, size = flux_score, color = z_score)) +
+  geom_point(alpha = 0.9) +
+  scale_color_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", midpoint = 0, name = "Z-score") +
+  scale_size_continuous(range = c(2, 9), name = "Score flux") +
+  labs(title = paste("Top pathways (Z-score) for", ct2_name), x = " ", y = " ") +
+  theme_bw(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+plot
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/METAflux_sc_dotplot_zscore.png", plot, width = 3000, height = 2000, units = "px", bg = "white")
+
+plot<-ggplot(df_dot, aes(x = celltype, y = pathway, size = flux_score, color = flux_score)) +
+  geom_point(alpha = 0.9) +
+  scale_color_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", midpoint = 0, name = "Flux mean score") +
+  scale_size_continuous(range = c(2, 9), name = "Score flux") +
+  labs(title = paste("Top pathways score for", ct2_name), x = " ", y = " ") +
+  theme_bw(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+plot
+ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/METAflux_sc_dotplot.png", plot, width = 3000, height = 2000, units = "px", bg = "white")
+```
+
+```{r}
+flux_df <- as.data.frame(flux)
+boot_cols <- grep("^P", colnames(flux_df), value = TRUE)
 
 df_long <- flux_df %>%
   mutate(raw_row = rownames(flux_df)) %>%
   rowwise() %>%
-  mutate(flux_med = median(c_across(all_of(boot_cols)), na.rm = TRUE)) %>%
   ungroup() %>%
   select(raw_row, flux_med)
 
@@ -94,7 +341,9 @@ for (i in pathway){
 path=i
 activity_score<-c()
 for (d in 1:ncol(mat_rxn_by_ct)){
-activity_score[d]<-mean(abs(mat_rxn_by_ct[which(unlist(human_gem$SUBSYSTEM)==i),d]))
+rxns_in_pw <- unlist(human_gem$ID)[which(unlist(human_gem$SUBSYSTEM) == i)]
+matched_rxns <- intersect(rownames(mat_rxn_by_ct), rxns_in_pw)
+activity_score[d]<-mean(abs(mat_rxn_by_ct[matched_rxns, d]), na.rm = TRUE)
 } 
 pathway_score[[i]]<-activity_score
 }
@@ -110,7 +359,7 @@ zscore_rows <- t(scale(t(mat_valid)))
 mapal <- colorRampPalette(RColorBrewer::brewer.pal(11,"RdBu"))(256)
 plot<-pheatmap(t(zscore_rows), cluster_rows = TRUE, cluster_cols = TRUE, show_colnames =F,
   color = rev(mapal), fontsize_row = 25, fontsize_col = 10, main = "Metabolic flux", angle_col = "45")
-ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/METAflux_sc.png", plot, width = 4000, height = 2000, units = "px", bg="white")
+#ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/METAflux_sc.png", plot, width = 4000, height = 2000, units = "px", bg="white")
 
 reaction<-force(human_gem)
 
@@ -121,5 +370,170 @@ mapal <- colorRampPalette(RColorBrewer::brewer.pal(11,"RdBu"))(256)
 plot<-pheatmap(zscore_rows_bridge, cluster_rows = TRUE, cluster_cols = T, 
   color = rev(mapal), fontsize_row = 15, fontsize_col = 12, main = "Metabolic flux", angle_col = "315")
 #plot_padded <- gtable_add_padding(plot$gtable, padding = unit(c(0.5, 5, 0.5, 10), "cm"))
-ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/METAflux_sc_bridge.png", plot, width = 5500, height = 2000, units = "px", bg="white")
+#ggsave("/home/a.blanc-boekholt/Documents/Singlecell-R/Scripts/Plots/METAflux_sc_bridge.png", plot, width = 5500, height = 2000, units = "px", bg="white")
+
+ct2_name <- vraie_liste[4]
+
+# Top 15
+top_pw_ct2 <- names(sort(zscore_rows[, ct2_name], decreasing = TRUE))[1:15]
+
+# Scores 
+df_dot <- as.data.frame(zscore_rows[top_pw_ct2, vraie_liste[1:4], drop = FALSE]) %>%
+    mutate(pathway = rownames(.)) %>%
+    pivot_longer(cols = -pathway,names_to = "celltype",values_to = "z_score") %>%
+    left_join(as.data.frame(all_pathway_score[top_pw_ct2, vraie_liste[1:4], drop = FALSE]) %>%
+            mutate(pathway = rownames(.)) %>%
+            pivot_longer(cols = -pathway,names_to = "celltype",values_to = "flux_score"), by = c("pathway", "celltype")) %>%
+    mutate(pathway = factor(pathway, levels = rev(top_pw_ct2)), celltype = factor(celltype, levels = vraie_liste[1:4]))
+
+ggplot(df_dot, aes(x = celltype, y = pathway, size = flux_score, color = z_score)) +
+    geom_point(alpha = 0.9) +
+    scale_color_gradient2(low = "#2166AC",mid = "#F7F7F7", high = "#B2182B", midpoint = 0, name = "Z-score") + scale_size_continuous(range = c(2, 9), name = "Score flux") +
+    labs(title = paste("Top pathways (Z-score) for", ct2_name),x = "Cell type",y = "Metabolic Pathway") + theme_bw(base_size = 12) +
+    theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+ggplot(df_dot, aes(x = celltype, y = pathway, size = flux_score, color = flux_score)) +
+    geom_point(alpha = 0.9) +
+    scale_color_gradient2(low = "#2166AC",mid = "#F7F7F7", high = "#B2182B", midpoint = 0, name = "Flux mean score") + scale_size_continuous(range = c(2, 9), name = "Score flux") +
+    labs(title = paste("Top pathways score for", ct2_name),x = "Cell type",y = "Metabolic Pathway") + theme_bw(base_size = 12) +
+    theme(axis.text.x = element_text(angle = 30, hjust = 1))
+```
+
+```{r}
+mat_ct <- sapply(strsplit(rownames(pw_ct_cell_mat), " \\| "), `[`, 2)
+mat_pw <- sapply(strsplit(rownames(pw_ct_cell_mat), " \\| "), `[`, 1)
+
+# Valeur résumée par cellule (V1..Vn) pour chaque (voie, type cellulaire)
+# Ici on prend la moyenne sur les cellules pour chaque couple (voie, cell_type)
+# Pour un test statistique sur les colonnes V1..Vn :
+diff_by_ct <- lapply(unique(mat_ct), function(ct) {
+  rows_ct <- which(mat_ct == ct)
+  rows_other <- which(mat_ct != ct)
+  
+  res_list <- lapply(unique(mat_pw[rows_ct]), function(pw) {
+    idx1 <- rows_ct[mat_pw[rows_ct] == pw]
+    idx2 <- rows_other[mat_pw[rows_other] == pw]
+    
+    v1 <- as.numeric(pw_ct_cell_mat[idx1, , drop = FALSE])
+    v2 <- as.numeric(pw_ct_cell_mat[idx2, , drop = FALSE])
+    
+    v1 <- v1[!is.na(v1)]
+    v2 <- v2[!is.na(v2)]
+    
+    pval <- if (length(v1) >= 2 && length(v2) >= 2) {
+      wilcox.test(v1, v2)$p.value
+    } else {
+      NA_real_
+    }
+    
+    data.frame(cell_type = ct, pathway = pw, mean_target = mean(v1), mean_others = mean(v2), diff = mean(v1) - mean(v2), pval = pval, stringsAsFactors = FALSE)
+  })
+  
+  df <- do.call(rbind, res_list)
+  df$padj <- p.adjust(df$pval, method = "BH")
+  df[order(df$padj, -abs(df$diff)), ]
+})
+
+names(diff_by_ct) <- unique(mat_ct)
+
+# Select pathways specific to celltype 2 Bridge 
+# "celltype 2" : Bridge 
+res_ct2 <- diff_by_ct[["celltype 2"]]
+
+# keep top N pathways differentially express for Bridge
+top_pathways_ct2 <- res_ct2 %>%
+    arrange(is.na(padj), padj, desc(abs(diff))) %>%
+    slice_head(n = 40) %>%
+    pull(pathway)
+
+mat_pw <- sapply(strsplit(rownames(pw_ct_cell_mat), " \\| "), `[`, 1)
+mat_ct <- sapply(strsplit(rownames(pw_ct_cell_mat), " \\| "), `[`, 2)
+
+# Moyenne mean per (pathway, cell_type)
+df_long <- lapply(top_pathways_ct2, function(pw) {
+    lapply(unique(mat_ct), function(ct) {
+        idx <- which(mat_pw == pw & mat_ct == ct)
+        vals <- as.numeric(pw_ct_cell_mat[idx, , drop = FALSE])
+        vals <- vals[!is.na(vals)]
+        
+        data.frame(pathway = pw, cell_type = ct, mean_flux = if (length(vals) > 0) mean(vals) else NA_real_, pct_active = if (length(vals) > 0) mean(vals > 1e-8) * 100 else NA_real_, stringsAsFactors = FALSE)
+    }) %>% bind_rows()
+}) %>% bind_rows()
+
+# Z-score
+df_plot <- df_long %>%
+    group_by(pathway) %>%
+    mutate(z_score = as.numeric(scale(mean_flux)), pathway = factor(pathway, levels = rev(top_pathways_ct2)), cell_type = factor(cell_type, levels = c("celltype 1", "celltype 2", "celltype 3", "celltype 4"))) %>%
+    ungroup()
+
+#Plots
+ggplot(df_plot, aes(x = cell_type, y = pathway, size = pct_active, color = z_score)) +
+    geom_point(alpha = 0.9) +
+    scale_color_gradient2(low = "#2166AC",mid = "#F7F7F7",high = "#B2182B",midpoint = 0, name = "Z-score\n(mean flux)") +
+    scale_size_continuous(range = c(2, 9), name = "% actif\n(> 1e-8)") +
+    labs(title = "Metabolic pathways specific to Intermediate population", x = "Cell type", y = "Metabolic pathways") +
+    theme_bw(base_size = 12) +
+    theme(axis.text.x = element_text(angle = 30, hjust = 1),
+        axis.text.y = element_text(size = 10),panel.grid.major = element_line(color = "grey90", linetype = "dashed"))
+
+ggplot(df_plot, aes(x = cell_type, y = pathway, size = pct_active, color = mean_flux)) +
+    geom_point(alpha = 0.9) +
+    scale_color_gradient2(low = "#2166AC",mid = "#F7F7F7",high = "#B2182B",midpoint = 0, name = "Z-score\n(mean flux)") +
+    scale_size_continuous(range = c(2, 9), name = "% actif\n(> 1e-8)") +
+    labs(title = "Metabolic pathways specific to Intermediate population", x = "Cell type", y = "Metabolic pathways") +
+    theme_bw(base_size = 12) +
+    theme(axis.text.x = element_text(angle = 30, hjust = 1),
+        axis.text.y = element_text(size = 10),panel.grid.major = element_line(color = "grey90", linetype = "dashed"))
+```
+
+External collection + AUCell
+
+```{r}
+library(msigdbr)
+library(AUCell)
+library(Seurat)
+library(dplyr)
+
+# Exemple : Reactome (C2 / CP:REACTOME) ou GO Biological Process (C5 / GO:BP)
+# Adaptez `species` si vos données sont chez la souris ("Mus musculus")
+msig_df <- msigdbr(
+  species = "Homo sapiens",
+  db_species = "HS",
+  collection = "C2",
+  subcollection = "CP:REACTOME" # ou "GO:BP", "CP:KEGG_LEGACY", "CP:WIKIPATHWAYS", etc.
+)
+
+# Filtrer uniquement les voies liées au métabolisme (ex. mot-clé "METABOLISM", "GLYCOLYSIS", "LIPID", "TCA")
+metab_df <- msig_df %>%
+  filter(grepl("METABOLISM|GLYCOLYSIS|LIPID|TCA|OXIDATIVE|AMINO_ACID|FATTY_ACID",
+               gs_name, ignore.case = TRUE))
+
+# Convertir en liste nommée : 1 élément = 1 voie, contenant les symboles de gènes
+gene_sets <- split(metab_df$gene_symbol, metab_df$gs_name)
+gene_sets <- lapply(gene_sets, unique)
+
+# Garder uniquement les voies présentes dans votre matrice d'expression (ex. >= 5 gènes)
+expr_mat <- GetAssayData(data, layer = "data") # ou slot = "data" selon version Seurat
+gene_sets <- lapply(gene_sets, function(g) intersect(g, rownames(expr_mat)))
+gene_sets <- gene_sets[lengths(gene_sets) >= 5]
+
+length(gene_sets)
+
+# 1. Classement des gènes par cellule (à calculer une seule fois sur expr_mat)
+cells_rankings <- AUCell_buildRankings(expr_mat, plotStats = FALSE)
+
+# 2. Calcul des scores AUC
+cells_AUC <- AUCell_calcAUC(gene_sets, cells_rankings, aucMaxRank = nrow(cells_rankings) * 0.05)
+auc_mat <- getAUC(cells_AUC)
+
+# 3. Intégrer dans Seurat
+data[["AUCell_ext"]] <- CreateAssayObject(data = auc_mat)
+DefaultAssay(data) <- "AUCell_ext"
+
+# Voir les top voies les plus enrichies (ex. top 15 par variance entre cellules)
+top_pw <- head(names(sort(apply(auc_mat, 1, var, na.rm = TRUE), decreasing = TRUE)), 15)
+top_pw<-gsub("_", "-", top_pw)
+DotPlot(data, features = top_pw) +
+  RotatedAxis() +
+  ggtitle("AUCell - Collections externes (métabolisme)")
 ```
